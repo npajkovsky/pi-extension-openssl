@@ -28,8 +28,7 @@ Build and start the OSSLP MCP server, then register it under the name `osslp`
 in `~/.pi/agent/mcp.json` (user) or `.pi/mcp.json` (project). The server name
 must be exactly `osslp`.
 
-Streamable HTTP (recommended; required for the slash commands to fetch the
-roster directly):
+Streamable HTTP (recommended):
 
 ```json
 {
@@ -59,14 +58,17 @@ stdio:
 }
 ```
 
-The endpoint URL is not hardcoded in the extension; it is read from the `url`
-of the `osslp` entry (project `.pi/mcp.json` first, then `~/.pi/agent/mcp.json`).
-Agent tool calls can also reach a stdio-configured `osslp` through the session's
-`mcp__osslp__group_members` tool via codemode, but slash commands cannot; with a
-stdio entry, run an agent tool such as `gh_single_approval_prs` once to seed the
-committer roster cache, after which the commands work from that cache. Without
-OSSLP, the commands and tools report that OSSLP is unconfigured instead of
-guessing committer status.
+The endpoint is not hardcoded in the extension; it is resolved from the `osslp`
+entry (project `.pi/mcp.json` first, then `~/.pi/agent/mcp.json`). Both shapes
+work for slash commands as well as agent tools. Agent tool calls reach the
+server through the session's `mcp__osslp__group_members` tool via codemode;
+slash commands get no tool-execution handle, so they fetch the roster
+themselves: over HTTP when the entry has `url`, or by spawning the configured
+`command`/`args` for a stdio entry (one child per invocation, killed after the
+call). Either way the roster is cached for 24 hours in
+`~/.cache/pi-extension-openssl/committers.json`. Without OSSLP, the commands
+and tools report that OSSLP is unconfigured instead of guessing committer
+status.
 
 The server must expose `group_members` and `find_person`.
 

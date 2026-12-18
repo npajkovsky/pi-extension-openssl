@@ -24,8 +24,9 @@ import {
 	defaultAgentDir,
 	errorMessage,
 	fetchRosterOverHttp,
+	fetchRosterOverStdio,
 	mcpResultText,
-	osslpEndpointUrl,
+	osslpTransport,
 	osslpUnavailableMessage,
 	parseGroupMembersPayload,
 	isUsableViewer,
@@ -226,13 +227,14 @@ export default function opensslPrApprovals(pi: ExtensionAPI) {
 	 * may use the on-disk roster. Neither path falls back to an association rule:
 	 * without a roster the run fails loudly instead of over-counting approvals.
 	 *
-	 * Two transports, because the two callers differ. A tool gets
-	 * `ctx.executeTool()` and so can reach the registered MCP tool (which is
-	 * `codemode`-exposed by default and therefore not directly callable). A command
-	 * handler gets `ExtensionCommandContext`, which has NO `executeTool()`, so it
-	 * falls back to fetching over streamable HTTP itself. Reaching the tool and
-	 * fetching the roster are separate concerns: see resolveOsslpReachability for
-	 * the first and fetchRosterOverHttp for the second.
+	 * Two routes, because the two callers differ. A tool gets `ctx.executeTool()`
+	 * and so can reach the registered MCP tool (which is `codemode`-exposed by
+	 * default and therefore not directly callable). A command handler gets
+	 * `ExtensionCommandContext`, which has NO `executeTool()`, so it falls back to
+	 * speaking the transport in mcp.json itself: streamable HTTP for a `url` entry,
+	 * or stdio (spawning the configured `command`/`args`) for a `command` entry.
+	 * Reaching the tool and fetching the roster are separate concerns: see
+	 * resolveOsslpReachability for the first, osslpTransport for the second.
 	 */
 	async function ensureRoster(
 		requireOsslp: boolean,
@@ -273,20 +275,23 @@ export default function opensslPrApprovals(pi: ExtensionAPI) {
 					}
 				}
 			} else {
-				const endpoint = osslpEndpointUrl({
+				const transport = osslpTransport({
 					agentDir: commandContext?.agentDir ?? defaultAgentDir(),
 					cwd: commandContext?.cwd,
 				});
-				if ("error" in endpoint) {
-					// Not a transport failure: the server is disabled, stdio, or absent from mcp.json.
+				if ("error" in transport) {
+					// Not a transport failure: the server is disabled or absent from mcp.json.
 					throw new Error(
 						`OSSLP \`${reachability.toolName}\` is reachable from the agent, but a command cannot fetch the ` +
-							`roster: ${endpoint.error}. Run the gh_single_approval_prs tool once to seed ` +
+							`roster: ${transport.error}. Run the gh_single_approval_prs tool once to seed ` +
 							`${committersCachePath()}.`,
 					);
 				}
 				try {
-					const text = await fetchRosterOverHttp(endpoint.url, { signal });
+					const text =
+						transport.kind === "http"
+							? await fetchRosterOverHttp(transport.url, { signal })
+							: await fetchRosterOverStdio(transport, { signal });
 					const roster = parseGroupMembersPayload(text);
 					writeCommitterRosterAtomic(committersCachePath(), roster);
 					return roster;

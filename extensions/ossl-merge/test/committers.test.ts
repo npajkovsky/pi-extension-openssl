@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -7,7 +7,8 @@ import {
 	COMMIT_GROUP,
 	committerSet,
 	committersCachePath,
-	osslpEndpointUrl,
+	fetchRosterOverStdio,
+	osslpTransport,
 	osslpToolExposure,
 	osslpUnavailableMessage,
 	resolveOsslpReachability,
@@ -142,20 +143,103 @@ test("server exposure is resolved from toolExposure before server exposure befor
 	);
 });
 
-test("endpoint resolution reads mcp.json and refuses missing/disabled/stdio entries", () => {
+test("transport resolution reads mcp.json for url and stdio entries, and refuses missing/disabled/incomplete ones", () => {
 	const agentDir = mkdtempSync(path.join(tmpdir(), "osslp-endpoint-"));
 	const write = (value: unknown) => writeFileSync(path.join(agentDir, "mcp.json"), JSON.stringify(value), "utf8");
 
-	assert.match((osslpEndpointUrl({ agentDir }) as { error: string }).error, /no "osslp" entry/);
+	assert.match((osslpTransport({ agentDir }) as { error: string }).error, /no "osslp" entry/);
 
 	write({ mcpServers: { osslp: { url: "http://172.31.254.2/" } } });
-	assert.deepEqual(osslpEndpointUrl({ agentDir }), { url: "http://172.31.254.2/" });
+	assert.deepEqual(osslpTransport({ agentDir }), { kind: "http", url: "http://172.31.254.2/" });
 
 	write({ mcpServers: { osslp: { url: "http://x/", enabled: false } } });
-	assert.match((osslpEndpointUrl({ agentDir }) as { error: string }).error, /disabled/);
+	assert.match((osslpTransport({ agentDir }) as { error: string }).error, /disabled/);
 
-	write({ mcpServers: { osslp: { command: "osslp-mcp" } } });
-	assert.match((osslpEndpointUrl({ agentDir }) as { error: string }).error, /no url/);
+	write({
+		mcpServers: {
+			osslp: { command: "osslp-mcp-server", args: ["--stdio"], env: { OSSLP_API_BASE_URL: "https://api.openssl.org" } },
+		},
+	});
+	assert.deepEqual(osslpTransport({ agentDir }), {
+		kind: "stdio",
+		command: "osslp-mcp-server",
+		args: ["--stdio"],
+		env: { OSSLP_API_BASE_URL: "https://api.openssl.org" },
+	});
+
+	// `args`, `env` and `cwd` are optional; a command entry without them is still valid.
+	write({ mcpServers: { osslp: { command: "osslp-mcp-server" } } });
+	assert.deepEqual(osslpTransport({ agentDir }), { kind: "stdio", command: "osslp-mcp-server", args: [] });
+
+	write({ mcpServers: { osslp: { description: "neither transport" } } });
+	assert.match((osslpTransport({ agentDir }) as { error: string }).error, /neither a url nor a command/);
+
+	// The project file wins over the agent file.
+	const cwd = mkdtempSync(path.join(tmpdir(), "osslp-project-"));
+	mkdirSync(path.join(cwd, ".pi"), { recursive: true });
+	writeFileSync(
+		path.join(cwd, ".pi", "mcp.json"),
+		JSON.stringify({ mcpServers: { osslp: { url: "http://project/" } } }),
+		"utf8",
+	);
+	assert.deepEqual(osslpTransport({ agentDir, cwd }), { kind: "http", url: "http://project/" });
+});
+
+/** A minimal stdio MCP server implementing initialize + group_members over NDJSON. */
+const FAKE_STDIO_SERVER = `
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const message = JSON.parse(line);
+  if (message.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} } } }) + "\\n");
+  } else if (message.method === "tools/call") {
+    if (process.env.FAKE_RPC_ERROR) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "boom" } }) + "\\n");
+    } else if (message.params?.name !== "group_members" || message.params?.arguments?.group !== "commit") {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "bad tools/call" } }) + "\\n");
+    } else {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: process.env.FAKE_PAYLOAD }] } }) + "\\n");
+    }
+  }
+});
+`;
+
+function stdioFixture(env: Record<string, string>) {
+	const dir = mkdtempSync(path.join(tmpdir(), "osslp-stdio-"));
+	const script = path.join(dir, "fake-osslp.mjs");
+	writeFileSync(script, FAKE_STDIO_SERVER, "utf8");
+	return { kind: "stdio" as const, command: process.execPath, args: [script], env };
+}
+
+test("stdio transport runs the MCP handshake, passes env and parses the roster", async () => {
+	const text = await fetchRosterOverStdio(stdioFixture({ FAKE_PAYLOAD: PAYLOAD }), { timeoutMs: 10000 });
+	const roster = parseGroupMembersPayload(text);
+	assert.deepEqual(roster.logins, ["esyr", "jakubjelen", "mattcaswell"]);
+});
+
+test("stdio transport surfaces JSON-RPC errors, a missing executable and a silent server", async () => {
+	const fixture = stdioFixture({ FAKE_PAYLOAD: PAYLOAD });
+	// The transport returns the raw payload text; parseGroupMembersPayload validates it.
+	assert.equal(await fetchRosterOverStdio({ ...fixture, env: { FAKE_PAYLOAD: "not-json" } }, { timeoutMs: 10000 }), "not-json");
+
+	await assert.rejects(
+		fetchRosterOverStdio({ kind: "stdio", command: process.execPath, args: fixture.args, env: { FAKE_RPC_ERROR: "1" } }, { timeoutMs: 10000 }),
+		/JSON-RPC error .*boom/,
+	);
+
+	await assert.rejects(
+		fetchRosterOverStdio({ kind: "stdio", command: "/nonexistent/osslp-mcp-server", args: [] }, { timeoutMs: 10000 }),
+		/failed to run/,
+	);
+
+	const silent = mkdtempSync(path.join(tmpdir(), "osslp-silent-"));
+	const script = path.join(silent, "silent.mjs");
+	writeFileSync(script, `import readline from "node:readline";\nreadline.createInterface({ input: process.stdin });\n`, "utf8");
+	await assert.rejects(
+		fetchRosterOverStdio({ kind: "stdio", command: process.execPath, args: [script] }, { timeoutMs: 200 }),
+		/did not answer within 200 ms/,
+	);
 });
 
 // --- viewer identity (--mine / --uncommented) ----------------------------

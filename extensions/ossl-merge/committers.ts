@@ -14,6 +14,7 @@
  * membership changes rarely.
  */
 
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -326,8 +327,21 @@ export function osslpUnavailableMessage(
 	);
 }
 
-/** Where osslp's streamable-HTTP endpoint is, resolved from mcp.json (global, then project). */
-export function osslpEndpointUrl(opts: { agentDir: string; cwd?: string }): { url: string } | { error: string } {
+/**
+ * How the extension talks to OSSLP from a command handler, resolved from mcp.json
+ * (project `.pi/mcp.json` first, then the agent dir).
+ *
+ * Commands get `ExtensionCommandContext`, which has no `executeTool()`: they cannot
+ * route a call through the session's MCP connection, so they speak the transport
+ * themselves. Both mcp.json shapes work: `url` (streamable HTTP) and
+ * `command`/`args`/`env`/`cwd` (stdio). There is no shell and no `${VAR}` expansion
+ * here; the values are used as written, which is enough for `env` literals.
+ */
+export type OsslpTransport =
+	| { kind: "http"; url: string }
+	| { kind: "stdio"; command: string; args: string[]; env?: Record<string, string>; cwd?: string };
+
+export function osslpTransport(opts: { agentDir: string; cwd?: string }): OsslpTransport | { error: string } {
 	const candidates = [
 		path.join(opts.cwd ?? "", ".pi", "mcp.json"),
 		path.join(opts.agentDir, "mcp.json"),
@@ -347,10 +361,27 @@ export function osslpEndpointUrl(opts: { agentDir: string; cwd?: string }): { ur
 	}
 	if (!server) return { error: `no "${OSSLP_SERVER}" entry in ${candidates.join(" or ")}` };
 	if (server.enabled === false) return { error: `the "${OSSLP_SERVER}" entry in ${server._file} is disabled` };
-	if (typeof server.url !== "string" || !server.url) {
-		return { error: `the "${OSSLP_SERVER}" entry in ${server._file} has no url (stdio servers are not reachable this way)` };
+	// Mirror the harness: a `url` wins when both keys are present.
+	if (typeof server.url === "string" && server.url) return { kind: "http", url: server.url };
+	if (typeof server.command === "string" && server.command) {
+		const args = Array.isArray(server.args)
+			? server.args.filter((arg: unknown): arg is string => typeof arg === "string")
+			: [];
+		const env: Record<string, string> = {};
+		if (server.env && typeof server.env === "object") {
+			for (const [key, value] of Object.entries(server.env)) {
+				if (typeof value === "string") env[key] = value;
+			}
+		}
+		return {
+			kind: "stdio",
+			command: server.command,
+			args,
+			...(Object.keys(env).length ? { env } : {}),
+			...(typeof server.cwd === "string" && server.cwd ? { cwd: server.cwd } : {}),
+		};
 	}
-	return { url: server.url };
+	return { error: `the "${OSSLP_SERVER}" entry in ${server._file} has neither a url nor a command` };
 }
 
 function parseSseMessages(text: string): any[] {
@@ -372,9 +403,10 @@ function parseSseMessages(text: string): any[] {
  * Fetch the roster over the MCP streamable-HTTP protocol directly, without the harness.
  *
  * Commands get `ExtensionCommandContext`, which has no `executeTool()`, so a command handler
- * cannot route a call through codemode or through the registered MCP tool. This is the
- * dependency-free fallback for that path: initialize, notify, then `tools/call`. It only
- * speaks the subset osslp needs and deliberately keeps no session (one call per invocation).
+ * cannot route a call through codemode or through the registered MCP tool. This is one of
+ * the two dependency-free fallbacks for that path (see also fetchRosterOverStdio):
+ * initialize, notify, then `tools/call`. It only speaks the subset osslp needs and
+ * deliberately keeps no session (one call per invocation).
  */
 export async function fetchRosterOverHttp(
 	url: string,
@@ -445,6 +477,127 @@ export async function fetchRosterOverHttp(
 	);
 	const result = await readResult(call, 2);
 	return mcpResultText(result, OSSLP_TOOL);
+}
+
+/**
+ * Fetch the roster over the stdio MCP transport directly, without the harness.
+ *
+ * The second fallback for command handlers: when the `osslp` mcp.json entry has
+ * `command`/`args` instead of `url`, spawn it the way the session would and speak
+ * the minimal newline-delimited JSON-RPC handshake: initialize,
+ * notifications/initialized, tools/call. One child per invocation; it is killed
+ * before returning, including on failure or abort.
+ */
+export async function fetchRosterOverStdio(
+	spec: Extract<OsslpTransport, { kind: "stdio" }>,
+	opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<string> {
+	const timeoutMs = opts.timeoutMs ?? 20000;
+	if (opts.signal?.aborted) throw new Error("OSSLP roster fetch aborted");
+	const child = spawn(spec.command, spec.args, {
+		stdio: ["pipe", "pipe", "pipe"],
+		env: { ...process.env, ...(spec.env ?? {}) },
+		...(spec.cwd ? { cwd: spec.cwd } : {}),
+	});
+
+	let stderr = "";
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk: string) => {
+		stderr = (stderr + chunk).slice(-4000);
+	});
+	// A child that dies before reading stdin makes write() emit EPIPE; the close/error
+	// handlers below report the real failure, so swallow it here.
+	child.stdin.on("error", () => {});
+
+	const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
+	let failure: Error | undefined;
+	const failAll = (error: Error) => {
+		if (failure) return;
+		failure = error;
+		for (const waiter of pending.values()) waiter.reject(error);
+		pending.clear();
+	};
+	const exitDetail = (code: number | null, signal: NodeJS.Signals | null) =>
+		`OSSLP stdio server "${spec.command}" exited before answering (code ${code ?? "none"}, signal ${signal ?? "none"})` +
+		(stderr.trim() ? `: ${stderr.trim()}` : "");
+	child.on("error", (error) => failAll(new Error(`failed to run "${spec.command}": ${error.message}`)));
+	child.on("close", (code, signal) => failAll(new Error(exitDetail(code, signal))));
+
+	let buffer = "";
+	child.stdout.setEncoding("utf8");
+	child.stdout.on("data", (chunk: string) => {
+		buffer += chunk;
+		let newline: number;
+		while ((newline = buffer.indexOf("\n")) !== -1) {
+			const line = buffer.slice(0, newline).replace(/\r$/, "").trim();
+			buffer = buffer.slice(newline + 1);
+			if (!line) continue;
+			let message: any;
+			try {
+				message = JSON.parse(line);
+			} catch {
+				failAll(new Error(`OSSLP stdio server wrote non-JSON output: ${line.slice(0, 200)}`));
+				continue;
+			}
+			// Server notifications and requests carry ids we never asked for; ignore them.
+			if (typeof message?.id !== "number") continue;
+			const waiter = pending.get(message.id);
+			if (!waiter) continue;
+			pending.delete(message.id);
+			if (message.error) {
+				waiter.reject(new Error(`JSON-RPC error from ${spec.command}: ${JSON.stringify(message.error)}`));
+			} else {
+				waiter.resolve(message.result);
+			}
+		}
+	});
+
+	const send = (message: unknown) => {
+		if (failure) throw failure;
+		child.stdin.write(JSON.stringify(message) + "\n");
+	};
+	const call = (id: number, method: string, params: object) =>
+		new Promise<any>((resolve, reject) => {
+			if (failure) {
+				reject(failure);
+				return;
+			}
+			pending.set(id, { resolve, reject });
+			send({ jsonrpc: "2.0", id, method, params });
+		});
+
+	let timer: NodeJS.Timeout | undefined;
+	const timeout = new Promise<never>((_resolve, reject) => {
+		timer = setTimeout(() => {
+			const error = new Error(
+				`OSSLP stdio server "${spec.command}" did not answer within ${timeoutMs} ms` +
+					(stderr.trim() ? `: ${stderr.trim()}` : ""),
+			);
+			failAll(error);
+			reject(error);
+		}, timeoutMs);
+	});
+	const onAbort = () => failAll(new Error("OSSLP roster fetch aborted"));
+	opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+	try {
+		const work = (async () => {
+			await call(1, "initialize", {
+				protocolVersion: "2025-06-18",
+				capabilities: {},
+				clientInfo: { name: "openssl-pr-approvals", version: "1.0.0" },
+			});
+			send({ jsonrpc: "2.0", method: "notifications/initialized" });
+			const result = await call(2, "tools/call", { name: "group_members", arguments: { group: COMMIT_GROUP } });
+			return mcpResultText(result ?? {}, OSSLP_TOOL);
+		})();
+		return await Promise.race([work, timeout]);
+	} finally {
+		if (timer) clearTimeout(timer);
+		opts.signal?.removeEventListener("abort", onAbort);
+		child.stdin.end();
+		if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+	}
 }
 
 /** The agent config directory: `PI_CODING_AGENT_DIR`, else `~/.pi/agent` (pi's own default). */
